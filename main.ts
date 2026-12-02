@@ -13,6 +13,12 @@
 // Practice result (2 Dec 2026, verified): 9/10 in 47.418 ms — i001–i007,
 // i009, i010 solved; i008 (60x67) unsolved in every attempt (its BP search
 // tree exceeds 97,000 nodes). See BRIEF.md and CANDIDATES.md.
+// SPEED FIX (3 Dec 2026): round 1 failed run_completes — grader TIMEOUT
+// (60 s, 1 CPU, 512 MB). BP iterations 6 -> 2, cold 30 -> 15; uniform
+// work cap 600k -> 200k; BP work cap 4M -> 2.5M; stateKey via join('').
+// Verified after the fix: still 9/10, total ~23 s locally (was 47.4 s),
+// 2x byte-identical. Fallback if round 2 still times out: BP_ITERS=1
+// (tested 18.4 s, same 9/10).
 // Usage (kit convention): MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR, else /input /output.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -25,11 +31,17 @@ const EMPTY = 2;
 const WORK_ATTEMPT_1 = 1500000;
 const WORK_ATTEMPT_2 = 1000000;
 // Work budget for the uniform-decimation attempt: cheap nodes, so a
-// poisoned attempt (a wrong extreme fix) burns out fast.
-const WORK_ATTEMPT_UNI = 600000;
+// poisoned attempt (a wrong extreme fix) burns out fast. Cut 600k -> 200k
+// on 3 Dec 2026: attempt 2 never solved a big practice puzzle (0/4), it
+// only burned ~1.9 s per puzzle before failing; the shallow budget keeps
+// its root-decimation diversity while capping the waste.
+const WORK_ATTEMPT_UNI = 200000;
 // Work budget for the warm-start BP attempt: i008 needs more than the
-// 1.5M that solved i007, and BP nodes cost ~6k work each.
-const WORK_ATTEMPT_BP = 4000000;
+// 1.5M that solved i007, and BP nodes cost ~6k work each. Cut 4M -> 2.5M
+// on 3 Dec 2026: round 1 timed out on the grader (60 s, 1 CPU); with
+// fewer BP iterations the solving puzzles use at most ~1.1M work, so 2.5M
+// keeps 2x headroom while halving the time a hopeless puzzle can burn.
+const WORK_ATTEMPT_BP = 2500000;
 // Max DFS nodes per puzzle attempt before giving up.
 const NODES_ATTEMPT_1 = 50000;
 const NODES_ATTEMPT_2 = 200000;
@@ -40,8 +52,16 @@ const PROBE_ROUNDS = 5;
 // Belief-propagation iterations per decimation round when warm-started
 // from the parent node's messages (a single cell changed, so the fixed
 // point barely moves). Cold start (first BP pass of an attempt) uses more.
-const BP_ITERS = 6;
-const BP_ITERS_COLD = 30;
+// Cut 6 -> 2 warm / 30 -> 15 cold on 3 Dec 2026: profiling showed BP is
+// 66-84% of runtime, iterations hit the cap 67-89% of the time, and
+// decimation never runs past round 1 — the branch choice (most-confident
+// cell) is already set by the first iterations. Node counts on the solved
+// puzzles are unchanged (i007 204, i009 383, i010 444) while total time
+// falls 47.4 s -> ~23 s. BP_ITERS=1 was tested too (18.4 s, same 9/10)
+// but kept at 2: on the unsolvable i008 the node count already doubles
+// at 1 iteration, so 2 preserves more branch quality on hard instances.
+const BP_ITERS = 2;
+const BP_ITERS_COLD = 15;
 // Decimation threshold: fix cells whose BP belief is above this (or below 1-this).
 const DECIMATE_TH = 0.9999;
 // Max BP decimation rounds per decimate() call (bounds one node's BP cost).
@@ -344,9 +364,10 @@ class Solver {
   }
 
   static stateKey(cells: Int8Array): string {
-    let key = '';
-    for (let i = 0; i < cells.length; i++) key += cells[i];
-    return key;
+    // Values are single digits 0/1/2, so join('') is an exact key — and
+    // far cheaper than char-by-char concatenation, which probing calls
+    // hundreds of thousands of times (i005: 236k lineCached calls).
+    return cells.join('');
   }
 
   lineCached(cells: Int8Array, clue: number[], out: Int8Array, cache: Map<string, Int8Array>): boolean {
